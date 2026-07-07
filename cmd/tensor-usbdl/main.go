@@ -62,6 +62,9 @@ var (
 	bitUSB  = false
 	fuzzDPM = false
 	stop    = false
+	observe = false
+
+	stopAfterIdle = 0.0 //Seconds of device silence after the last served stage before sending DNW STOP (0 = never)
 
 	src         = "sources"
 	factory     = "bootloader.img"
@@ -140,7 +143,8 @@ func usage() {
 			" --dnw         | none   | Overrides the download address (or command) to %X\n"+
 			" --usb         | none   | Sets the 1040th byte to 01 if it is 00\n"+
 			" --fuzzdpm     | none   | (DANGEROUS!) Fuzzes an empty DPM image with random data\n"+
-			" --stop        | none   | Sends the DNW STOP command to the device upon connection\n",
+			" --stop        | none   | Sends the DNW STOP command to the device upon connection\n"+
+			" --stop-after-idle | number | Seconds of silence after the last served stage before sending DNW STOP to force handoff (0=never)\n",
 		src, factory, ota,
 		prog,
 		src, factory, ota,
@@ -160,6 +164,8 @@ func main() {
 	pflag.BoolVar(&bitUSB, "usb", false, "")
 	pflag.BoolVar(&fuzzDPM, "fuzzdpm", false, "")
 	pflag.BoolVar(&stop, "stop", false, "")
+	pflag.BoolVar(&observe, "observe", false, "")
+	pflag.Float64Var(&stopAfterIdle, "stop-after-idle", stopAfterIdle, "")
 	pflag.StringVarP(&src, "src", "i", src, "")
 	pflag.StringVarP(&factory, "factory", "f", factory, "")
 	pflag.StringVarP(&ota, "ota", "o", ota, "")
@@ -336,6 +342,8 @@ func main() {
 
 		request := ""
 		upload := false
+		lastActivity := time.Now()
+		stopSent := false
 		for {
 			if dnw.Closed() {
 				break
@@ -352,8 +360,22 @@ func main() {
 				break
 			}
 			if msg == nil {
+				//Device has gone quiet. If it went silent after we served at least
+				//one stage (the chain loaded but the BootROM never self-initiated the
+				//jump), optionally nudge it with the DNW STOP command to force the
+				//handoff/execute. Fires at most once per connection.
+				if stopAfterIdle > 0 && !stopSent && lastSent != "" &&
+					time.Since(lastActivity) >= time.Duration(stopAfterIdle*float64(time.Second)) {
+					log.Infof("No activity for %.1fs after serving %s; sending DNW STOP to force handoff", stopAfterIdle, lastSent)
+					if err := dnw.WriteCmd(tensorutils.CmdStop); err != nil {
+						log.Errorln("Failed to send STOP:", err)
+					}
+					stopSent = true
+					lastActivity = time.Now()
+				}
 				continue
 			}
+			lastActivity = time.Now()
 
 			switch msg.Command() {
 			case "C":
@@ -363,6 +385,11 @@ func main() {
 				}
 				upload = false
 				log.Infof("> %s", request)
+
+				if observe {
+					log.Infoln("[observe] device asked for", request, "- NOT serving (read-only capture)")
+					continue
+				}
 
 				var bl *crunchio.Buffer
 				var op int //0=full, 1=header, 2=body
@@ -444,6 +471,7 @@ func main() {
 				if err == nil {
 					log.Infof("Sent %s", request)
 					lastSent = request
+					lastActivity = time.Now()
 				}
 			case "\x00":
 				log.Tracef("Received control: 0x%0X", msg.Command())
