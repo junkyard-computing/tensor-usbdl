@@ -140,6 +140,7 @@ func (dnw *DNW) readMsg(r *crunchio.Buffer) (*Message, error) {
 	}
 
 	buf := make([]byte, 0)
+	idleStart := time.Now()
 	for {
 		p := make([]byte, 1)
 		n, err := dnw.read(r, p)
@@ -161,8 +162,16 @@ func (dnw *DNW) readMsg(r *crunchio.Buffer) (*Message, error) {
 			if dnw.Closed() {
 				break
 			}
+			//The device is idle with nothing buffered. Yield to the caller
+			//periodically (instead of busy-spinning here forever) so it can run
+			//idle handling such as --stop-after-idle while the device is silent.
+			if time.Since(idleStart) >= 100*time.Millisecond {
+				return nil, nil
+			}
+			time.Sleep(time.Millisecond)
 			continue
 		}
+		idleStart = time.Now()
 		b := p[0]
 
 		if b == '\n' || b == '\r' {
@@ -311,8 +320,20 @@ func (dnw *DNW) write(p []byte) (int, error) {
 	if err != nil {
 		return n, err
 	}
-	if err := dnw.port.Drain(); err != nil {
-		return n, err
+	//Drain with a timeout. On a quiet/dormant device (e.g. one that has
+	//loaded a full chain and gone silent) port.Drain() can block forever,
+	//which previously wedged the connect-time '\n'/STOP writes and meant the
+	//DNW STOP command was never actually transmitted. The bytes are already
+	//handed to the OS USB stack by the time Write() returns, so bounding the
+	//drain is safe.
+	done := make(chan error, 1)
+	go func() { done <- dnw.port.Drain() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			return n, err
+		}
+	case <-time.After(500 * time.Millisecond):
 	}
 	return n, nil
 }
