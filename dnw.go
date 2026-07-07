@@ -3,6 +3,7 @@ package tensorutils
 import (
 	"fmt"
 	"io"
+	"os"
 	"sync"
 	"time"
 
@@ -17,6 +18,31 @@ var (
 	}
 	claimDNW = make(map[string]*DNW)
 )
+
+// Raw serial trace: set TENSOR_USBDL_RAWLOG=<path> to append a timestamped
+// hex dump of every byte in both directions. RX (device->host) is logged in
+// full (device messages are small); TX (host->device) is truncated because
+// image uploads are large and only the framing bytes are interesting.
+var rawLog *os.File
+
+func init() {
+	if path := os.Getenv("TENSOR_USBDL_RAWLOG"); path != "" {
+		rawLog, _ = os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+	}
+}
+
+func rawLogf(dir string, p []byte) {
+	if rawLog == nil {
+		return
+	}
+	b := p
+	trunc := ""
+	if dir == "TX" && len(b) > 64 {
+		b = b[:64]
+		trunc = fmt.Sprintf(" ...(+%d)", len(p)-64)
+	}
+	fmt.Fprintf(rawLog, "[%s] %s %d: %x%s\n", time.Now().Format("15:04:05.000"), dir, len(p), b, trunc)
+}
 
 // GetDNW finds the next device known to be compatible with DNW and claims it
 func GetDNW() (*DNW, error) {
@@ -188,6 +214,7 @@ func (dnw *DNW) readThread() {
 
 		//Write it to the message queue
 		p = p[:n]
+		rawLogf("RX", p)
 		_, err = dnw.buffer.Write(p)
 		if err != nil {
 			break
@@ -279,6 +306,7 @@ func (dnw *DNW) Write(p []byte) (int, error) {
 	return dnw.write(p)
 }
 func (dnw *DNW) write(p []byte) (int, error) {
+	rawLogf("TX", p)
 	n, err := dnw.port.Write(p)
 	if err != nil {
 		return n, err
